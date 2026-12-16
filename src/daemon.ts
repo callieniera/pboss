@@ -15,7 +15,7 @@
  */
 
 import { ProcessManager } from "./process-manager.ts";
-import { Dashboard } from "./dashboard.ts";
+import { Dashboard, loadDashboardConfig, saveDashboardConfig } from "./dashboard.ts";
 import { ModuleManager } from "./module-manager.ts";
 import { CronJobManager } from "./cron-jobs.ts";
 import { DependencyError } from "./dependencies.ts";
@@ -212,6 +212,24 @@ export default class Daemon {
     const cloudCfg = await loadCloudConfig();
     if (cloudCfg) {
       this.cloudAgent.start(cloudCfg);
+    }
+
+    // Web dashboard: restore if it was enabled before the last daemon restart.
+    // Only when running as a real daemon (_daemonEnabled) so in-process
+    // initialize(false) callers never bind dashboard ports. A bind failure
+    // (e.g. EADDRINUSE) is logged and never bricks daemon boot.
+    if (_daemonEnabled) {
+      const dashCfg = await loadDashboardConfig();
+      if (dashCfg?.enabled) {
+        try {
+          await this.dashboard.start(dashCfg.port, dashCfg.metricsPort);
+        } catch (err) {
+          console.error(
+            `[pboss] Failed to restore web dashboard on port ${dashCfg.port} (metrics ${dashCfg.metricsPort}):`,
+            err instanceof Error ? err.message : err
+          );
+        }
+      }
     }
 
     this.metricsInterval = setInterval(() => {
@@ -496,10 +514,17 @@ export default class Daemon {
           const port = msg.data?.port || DASHBOARD_PORT;
           const metricsPort = msg.data?.metricsPort || METRICS_PORT;
           await dashboard.start(port, metricsPort);
+          await saveDashboardConfig({ enabled: true, port, metricsPort });
           return { type: "dashboard", data: { port, metricsPort }, success: true, id: msg.id };
         }
         case "dashboardStop": {
-          dashboard.stop();
+          const activePort = dashboard.port;
+          const activeMetricsPort = dashboard.metricsPort;
+          await dashboard.stop();
+          const existing = await loadDashboardConfig();
+          const port = activePort ?? existing?.port ?? DASHBOARD_PORT;
+          const metricsPort = activeMetricsPort ?? existing?.metricsPort ?? METRICS_PORT;
+          await saveDashboardConfig({ enabled: false, port, metricsPort });
           return { type: "dashboardStop", success: true, id: msg.id };
         }
         case "moduleInstall": {
@@ -716,7 +741,7 @@ export default class Daemon {
           // persisted stop here would resurrect the whole machine as
           // "stopped" after every reboot.
           await pm.stopAll({ persist: false });
-          dashboard.stop();
+          await dashboard.stop();
           this.cronJobManager!.stop();
           if (this.cloudAgent) await this.cloudAgent.stop({ revoke: false, quiet: true });
           clearInterval(metricsInterval);

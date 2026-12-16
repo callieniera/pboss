@@ -54,6 +54,8 @@ export const METRICS_PORT = 9616;
 export const CLOUD_FILE = join(PBOSS_HOME, "cloud.json");
 /** Resource threshold alert config (`pboss alerts`), same dir pattern. */
 export const ALERT_THRESHOLDS_FILE = join(PBOSS_HOME, "alert-thresholds.json");
+/** Web dashboard persistence (`pboss dashboard` / `pboss dashboard stop`). */
+export const DASHBOARD_CONFIG_FILE = join(PBOSS_HOME, "dashboard.json");
 /** User login state (`pboss login`), 0600 — separate from the machine credential. */
 export const CLOUD_USER_FILE = join(PBOSS_HOME, "cloud-user.json");
 /** Default ProcBoss Cloud endpoint — the production cloud at
