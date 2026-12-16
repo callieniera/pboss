@@ -14,19 +14,77 @@
  * License: GPL-3.0-only
  */
 
+import { readFile, writeFile, mkdir } from "node:fs/promises";
+import { dirname } from "node:path";
 import { ProcessManager } from "./process-manager.ts";
 import { getDashboardHTML } from "./dashboard-ui.ts";
-import { DASHBOARD_PORT, METRICS_PORT } from "./constants.ts";
+import { DASHBOARD_CONFIG_FILE, DASHBOARD_PORT, METRICS_PORT } from "./constants.ts";
 import { ignore } from "./error-handling.ts";
 import { getRuntime } from "./runtime/index.ts";
 import type { PBServerHandle, PBWsSocket } from "./runtime/index.ts";
 
 const R = getRuntime();
 
+export interface DashboardConfig {
+  enabled: boolean;
+  port: number;
+  metricsPort: number;
+}
+
+function validPort(v: unknown, fallback: number): number {
+  return typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= 65535
+    ? v
+    : fallback;
+}
+
+/**
+ * Read ~/.pboss/dashboard.json. Tolerant: a missing, malformed, or
+ * non-object file is recorded via ignore() and returns null (never throws).
+ */
+export async function loadDashboardConfig(
+  path: string = DASHBOARD_CONFIG_FILE
+): Promise<DashboardConfig | null> {
+  try {
+    const parsed: unknown = JSON.parse(await readFile(path, "utf-8"));
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+      ignore(`read dashboard config ${path}`, new Error("dashboard config must be a JSON object"));
+      return null;
+    }
+    if (!("enabled" in parsed) || typeof parsed.enabled !== "boolean") {
+      return null;
+    }
+    const portVal = "port" in parsed ? parsed.port : undefined;
+    const metricsPortVal = "metricsPort" in parsed ? parsed.metricsPort : undefined;
+    return {
+      enabled: parsed.enabled,
+      port: validPort(portVal, DASHBOARD_PORT),
+      metricsPort: validPort(metricsPortVal, METRICS_PORT),
+    };
+  } catch (err) {
+    ignore(`read dashboard config ${path}`, err);
+    return null;
+  }
+}
+
+/** Persist the dashboard configuration to disk (mkdir-safe). */
+export async function saveDashboardConfig(
+  cfg: DashboardConfig,
+  path: string = DASHBOARD_CONFIG_FILE
+): Promise<void> {
+  try {
+    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+  } catch {
+    // exists already — writeFile reports the honest error below
+  }
+  await writeFile(path, JSON.stringify(cfg, null, 2));
+}
+
 export class Dashboard {
 
   private server: PBServerHandle | null = null;
   private metricsServer: PBServerHandle | null = null;
+  private currentPort: number | null = null;
+  private currentMetricsPort: number | null = null;
 
   private clients: Set<PBWsSocket> = new Set();
   private pm: ProcessManager;
@@ -36,10 +94,24 @@ export class Dashboard {
     this.pm = pm;
   }
 
+  get port(): number | null {
+    return this.currentPort;
+  }
+
+  get metricsPort(): number | null {
+    return this.currentMetricsPort;
+  }
+
   async start(port: number = DASHBOARD_PORT, metricsPort: number = METRICS_PORT): Promise<void> {
+    // If already running (e.g. changing ports), cleanly stop existing servers
+    // and timer before re-binding so no sockets or intervals leak.
+    if (this.server || this.metricsServer || this.updateInterval) {
+      await this.stop();
+    }
+
     // Dashboard + WebSocket server — the runtime adapter's native serve
     // (Bun.serve / node:http+ws / Deno.serve, with native WS upgrades).
-    this.server = await R.network.serve({
+    const server = await R.network.serve({
       port,
       fetch: (req, ctx) => {
         const url = new URL(req.url);
@@ -105,21 +177,38 @@ export class Dashboard {
       },
     });
 
-    // Separate Prometheus metrics server
-    this.metricsServer = await R.network.serve({
-      port: metricsPort,
-      fetch: (req) => {
-        const url = new URL(req.url);
-        if (url.pathname === "/metrics") {
-          return new Response(this.pm.getPrometheusMetrics(), {
-            headers: { "Content-Type": "text/plain; charset=utf-8" },
+    // Separate Prometheus metrics server. If binding fails, tear down the
+    // dashboard server we just opened so no partial listener leaks.
+    let metricsServer: PBServerHandle;
+    try {
+      metricsServer = await R.network.serve({
+        port: metricsPort,
+        fetch: (req) => {
+          const url = new URL(req.url);
+          if (url.pathname === "/metrics") {
+            return new Response(this.pm.getPrometheusMetrics(), {
+              headers: { "Content-Type": "text/plain; charset=utf-8" },
+            });
+          }
+          return new Response("ProcBoss Metrics Server\nGET /metrics for Prometheus format", {
+            status: 200,
           });
-        }
-        return new Response("ProcBoss Metrics Server\nGET /metrics for Prometheus format", {
-          status: 200,
-        });
-      },
-    });
+        },
+      });
+    } catch (err) {
+      this.clients.clear();
+      try {
+        await server.stop();
+      } catch (stopErr) {
+        ignore("cleanup dashboard server after metrics bind failure", stopErr);
+      }
+      throw err;
+    }
+
+    this.server = server;
+    this.metricsServer = metricsServer;
+    this.currentPort = port;
+    this.currentMetricsPort = metricsPort;
 
     // Periodic broadcast
     this.updateInterval = setInterval(async () => {
@@ -203,10 +292,36 @@ export class Dashboard {
     }
   }
 
-  stop() {
-    if (this.updateInterval) clearInterval(this.updateInterval);
-    if (this.server) void this.server.stop();
-    if (this.metricsServer) void this.metricsServer.stop();
+  async stop(): Promise<void> {
+    if (this.updateInterval) {
+      clearInterval(this.updateInterval);
+      this.updateInterval = null;
+    }
+    const server = this.server;
+    const metricsServer = this.metricsServer;
+    this.server = null;
+    this.metricsServer = null;
+    this.currentPort = null;
+    this.currentMetricsPort = null;
     this.clients.clear();
+
+    const stops: Promise<void>[] = [];
+    if (server) {
+      stops.push(
+        Promise.resolve(server.stop()).catch((err) => {
+          ignore("stop dashboard server", err);
+        })
+      );
+    }
+    if (metricsServer) {
+      stops.push(
+        Promise.resolve(metricsServer.stop()).catch((err) => {
+          ignore("stop dashboard metrics server", err);
+        })
+      );
+    }
+    if (stops.length > 0) {
+      await Promise.all(stops);
+    }
   }
 }
